@@ -150,7 +150,7 @@ func (u *catalogUpdater) refresh(ctx context.Context, source string, generation 
 	data, _, errFetch := u.fetchCatalog(ctx, source)
 	if errFetch != nil {
 		if ctx.Err() == nil {
-			log.Warn("model catalog refresh failed; keeping last valid catalog")
+			log.Warnf("model catalog refresh failed; keeping last valid catalog: %v", errFetch)
 		}
 		return
 	}
@@ -165,7 +165,7 @@ func (u *catalogUpdater) refresh(ctx context.Context, source string, generation 
 	}
 	u.mu.Unlock()
 	if errPublish != nil {
-		log.Warn("model catalog rejected; keeping last valid catalog")
+		log.Warnf("model catalog rejected; keeping last valid catalog: %v", errPublish)
 		return
 	}
 	notifyModelRefresh(changed)
@@ -236,7 +236,7 @@ func (u *catalogUpdater) refreshOnDemandWithProxy(ctx context.Context, fallbackS
 	}
 	if errFetch != nil {
 		if fetchCtx.Err() == nil {
-			log.Warn("model catalog refresh failed; keeping last valid catalog")
+			log.Warnf("model catalog refresh failed; keeping last valid catalog: %v", errFetch)
 		}
 		return CatalogSourceStatus{
 			Source: displaySource,
@@ -273,7 +273,7 @@ func (u *catalogUpdater) refreshOnDemandWithProxy(ctx context.Context, fallbackS
 	}
 	u.mu.Unlock()
 	if errPublish != nil {
-		log.Warn("model catalog rejected; keeping last valid catalog")
+		log.Warnf("model catalog rejected; keeping last valid catalog: %v", errPublish)
 		return CatalogSourceStatus{
 			Source: displaySource,
 			Error:  errPublish.Error(),
@@ -349,9 +349,14 @@ func catalogFetcherWithSource(embedded []byte, urls []string, validate func([]by
 		if source != "" {
 			sources = []string{source}
 		}
+		var errs []error
 		for _, candidate := range sources {
 			data, errRead := readCatalogSource(ctx, candidate)
-			if errRead == nil && validate(data) == nil {
+			if errRead != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", candidate, errRead))
+			} else if errValidate := validate(data); errValidate != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", candidate, errValidate))
+			} else {
 				return data, candidate, nil
 			}
 			if ctx != nil && ctx.Err() != nil {
@@ -362,7 +367,7 @@ func catalogFetcherWithSource(embedded []byte, urls []string, validate func([]by
 		if len(sources) > 0 {
 			fallbackCandidate = sources[0]
 		}
-		return nil, fallbackCandidate, fmt.Errorf("no valid model catalog source")
+		return nil, fallbackCandidate, fmt.Errorf("no valid model catalog source: %w", errors.Join(errs...))
 	}
 }
 
