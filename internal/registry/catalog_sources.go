@@ -24,6 +24,13 @@ const (
 	defaultCatalogFetchTimeout = 30 * time.Second
 )
 
+// A fetch that fails at start, before DNS answers on a freshly booted box,
+// retries with doubling delay until one succeeds; the ticker takes over then.
+var (
+	catalogRetryInitial = 5 * time.Second
+	catalogRetryMax     = 2 * time.Minute
+)
+
 type catalogProxyContextKey struct{}
 
 func withCatalogProxyURL(ctx context.Context, proxyURL string) context.Context {
@@ -105,7 +112,22 @@ func (u *catalogUpdater) configureWithProxy(ctx context.Context, source, proxyUR
 		fetchCtx = withCatalogProxyURL(refreshCtx, proxyKey)
 	}
 	go func() {
-		u.refresh(fetchCtx, source, generation)
+		delay, failed := catalogRetryInitial, 0
+		for !u.refresh(fetchCtx, source, generation) {
+			if source == embeddedCatalogSource {
+				return
+			}
+			select {
+			case <-refreshCtx.Done():
+				return
+			case <-time.After(delay):
+			}
+			delay = min(delay*2, catalogRetryMax)
+			failed++
+		}
+		if failed > 0 && refreshCtx.Err() == nil {
+			log.Infof("model catalog fetched after %d failed attempt(s) at start", failed)
+		}
 		if source == embeddedCatalogSource {
 			return
 		}
@@ -141,7 +163,10 @@ type CatalogRefreshResult struct {
 	ChangedProviders []string                       `json:"changed_providers"`
 }
 
-func (u *catalogUpdater) refresh(ctx context.Context, source string, generation uint64) {
+// refresh reports whether a catalog stands for this source. A stale
+// generation, a newer publication already in place or a cancelled context
+// reads as standing, since no retry can serve it.
+func (u *catalogUpdater) refresh(ctx context.Context, source string, generation uint64) bool {
 	u.mu.Lock()
 	u.requestSeq++
 	seq := u.requestSeq
@@ -152,12 +177,12 @@ func (u *catalogUpdater) refresh(ctx context.Context, source string, generation 
 		if ctx.Err() == nil {
 			log.Warnf("model catalog refresh failed; keeping last valid catalog: %v", errFetch)
 		}
-		return
+		return ctx.Err() != nil
 	}
 	u.mu.Lock()
 	if generation != u.generation || seq <= u.publishedSeq || ctx.Err() != nil {
 		u.mu.Unlock()
-		return
+		return true
 	}
 	changed, errPublish := u.publish(data)
 	if errPublish == nil {
@@ -166,9 +191,10 @@ func (u *catalogUpdater) refresh(ctx context.Context, source string, generation 
 	u.mu.Unlock()
 	if errPublish != nil {
 		log.Warnf("model catalog rejected; keeping last valid catalog: %v", errPublish)
-		return
+		return false
 	}
 	notifyModelRefresh(changed)
+	return true
 }
 
 func (u *catalogUpdater) refreshOnDemand(ctx context.Context, fallbackSource string, defaultURLs []string) (CatalogSourceStatus, error) {
